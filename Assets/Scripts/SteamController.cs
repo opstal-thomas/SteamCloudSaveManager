@@ -1,5 +1,6 @@
 ﻿using Steamworks;
 using System;
+using System.Globalization;
 using System.IO;
 using UnityEngine;
 
@@ -29,70 +30,94 @@ namespace TMG {
             SteamAPI.RunCallbacks();
         }
 
-        public void HookToSteam(uint appID) {
-            UpdateSteamAppId(appID);
-            try {
-                bool restartAppIfNecessary = SteamAPI.RestartAppIfNecessary(new AppId_t(appID));
-                bool init = SteamAPI.Init();
-                initialized = !restartAppIfNecessary && init;
-                onSteamHook?.Invoke(initialized, string.Empty);
-            } catch (Exception error) {
-                onSteamHook?.Invoke(false, error.Message);
-            }
+        private void OnDestroy() {
+            ShutdownSteam();
         }
 
-        private void UpdateSteamAppId(uint appId) {
-            try {
-                string appIdFilePath;
+        public void HookToSteam(uint appID) {
+            if (initialized)
+                return;
 
-#if UNITY_EDITOR
-                // In the editor, the working directory is the project root
-                appIdFilePath = Path.Combine(Directory.GetCurrentDirectory(), "steam_appid.txt");
-#else
-                // In builds, place it next to the executable
-                appIdFilePath = Path.Combine(Application.dataPath, "..", "steam_appid.txt");
-                appIdFilePath = Path.GetFullPath(appIdFilePath);
-#endif
-
-                File.WriteAllText(appIdFilePath, appId.ToString());
-            } catch (Exception ex) {
-                Debug.LogError($"[SteamAppIdUpdater] Failed to update steam_appid.txt: {ex}");
+            if (appID == 0) {
+                onSteamHook?.Invoke(false, "Please enter a valid AppID.");
+                return;
             }
+
+            string errorMessage = string.Empty;
+
+            try {
+                File.WriteAllText(GetSteamAppIdFilePath(), appID.ToString(CultureInfo.InvariantCulture));
+
+                // This is a standalone utility, not the Steam game being managed.
+                // RestartAppIfNecessary could launch the selected game instead.
+                ESteamAPIInitResult result = SteamAPI.InitEx(out errorMessage);
+                if (result == ESteamAPIInitResult.k_ESteamAPIInitResult_OK) {
+                    initialized = true;
+
+                    // Steam may retain a previous AppID in the current process.
+                    // Never allow save operations against an unexpected application.
+                    uint actualAppID = SteamUtils.GetAppID().m_AppId;
+                    if (actualAppID != appID) {
+                        errorMessage = $"Steam initialized for AppID {actualAppID} instead of {appID}. Restart the manager (or Unity Editor) before trying again.";
+                        ShutdownSteam();
+                    } else {
+                        errorMessage = string.Empty;
+                    }
+                } else if (string.IsNullOrEmpty(errorMessage)) {
+                    errorMessage = $"Steam initialization failed ({result}).";
+                }
+            } catch (Exception error) {
+                ShutdownSteam();
+                errorMessage = error.Message;
+            }
+
+            onSteamHook?.Invoke(initialized, errorMessage);
+        }
+
+        private string GetSteamAppIdFilePath() {
+#if UNITY_EDITOR
+            return Path.Combine(Directory.GetCurrentDirectory(), "steam_appid.txt");
+#else
+            return Path.GetFullPath(Path.Combine(Application.dataPath, "..", "steam_appid.txt"));
+#endif
         }
 
         public string GetStoredSteamAppID() {
             try {
-                string appIdFilePath;
-
-#if UNITY_EDITOR
-                // In the editor, the working directory is the project root
-                appIdFilePath = Path.Combine(Directory.GetCurrentDirectory(), "steam_appid.txt");
-#else
-                // In builds, place it next to the executable
-                appIdFilePath = Path.Combine(Application.dataPath, "..", "steam_appid.txt");
-                appIdFilePath = Path.GetFullPath(appIdFilePath);
-#endif
-
-                return File.ReadAllText(appIdFilePath);
+                string appIdFilePath = GetSteamAppIdFilePath();
+                return File.Exists(appIdFilePath) ? File.ReadAllText(appIdFilePath).Trim() : string.Empty;
             } catch (Exception ex) {
-                Debug.LogError($"[SteamAppIdUpdater] Failed to update steam_appid.txt: {ex}");
+                Debug.LogError($"[SteamAppIdUpdater] Failed to read steam_appid.txt: {ex}");
+                return string.Empty;
             }
-
-            return string.Empty;
         }
 
         public void UnhookFromSteam() {
-            SteamAPI.Shutdown();
-            initialized = false;
+            ShutdownSteam();
             onSteamUnhooked?.Invoke();
         }
 
+        private void ShutdownSteam() {
+            if (!initialized)
+                return;
+
+            initialized = false;
+            try {
+                SteamAPI.Shutdown();
+            } catch (Exception error) {
+                Debug.LogException(error);
+            }
+        }
+
         public void DeleteSaveFile(string fileName) {
-            bool success = SteamRemoteStorage.FileDelete(fileName);
+            bool success = initialized && !string.IsNullOrEmpty(fileName) && SteamRemoteStorage.FileDelete(fileName);
             onSaveFileDeleted?.Invoke(success);
         }
 
         public string[] GetCloudSaveFiles() {
+            if (!initialized)
+                return Array.Empty<string>();
+
             int fileCount = SteamRemoteStorage.GetFileCount();
             string[] fileNames = new string[fileCount];
             for (int i = 0; i < fileCount; i++)
