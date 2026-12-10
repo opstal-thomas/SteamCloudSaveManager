@@ -1,16 +1,23 @@
 # Steam Cloud Save Manager
 
-A simple Unity application that allows you to remove save files from supported steam games.
+A simple Unity application that allows you to remove save files from supported Steam games.
 
-I will be looking into more functionality in the future but this is all i needed for the time being.
+Not all Steam games use the Steam Cloud API. This application supports games whose saves are accessible through the Steam Remote Storage API. File deletion removes the local Steam Remote Storage file and requests propagation of the deletion to the cloud.
 
+## Setup
 
-Created because Steam does not have this functionality within steam itself.
+This project uses [Facepunch.Steamworks 2.5.2](https://github.com/Facepunch/Facepunch.Steamworks/releases/tag/2.5.2).
 
-Note: Not all steam games use the steam API to manage cloud saves. This application only supports games that use the Cloud Save API that steam provides with it's SDK.
+Before opening Unity 6000.0.32f1, install the pinned official Unity release:
 
-This project uses [Steamworks.NET 2025.165.0](https://github.com/rlabrecque/Steamworks.NET/releases/tag/2025.165.0) (Steamworks SDK 1.65), installed via Unity Package Manager. Open the project with Unity 6000.0.32f1 and allow Unity to resolve the pinned Git dependency (Git must be installed).
+```sh
+python3 Tools/install_facepunch.py
+```
 
-Run the Steam client under the same OS user before connecting. For Windows/Linux standalone builds, launch the manager with its executable directory as the working directory so Steam can find the generated `steam_appid.txt`. If Steam retains a previous AppID when switching games, restart the manager (or Unity Editor) and reconnect. Only delete files you intend to remove; test with disposable cloud saves.
+On Windows use `py -3 Tools/install_facepunch.py`. Python 3.9+ is required. You can also download the official release archive separately and pass `--archive PATH` to the installer. It verifies the SHA-256 digest and extracts the release Unity binaries and their original plugin import metadata, adjusting the managed POSIX editor selector on Linux. Re-run it when switching between macOS and Linux editor hosts. The generated dependency directory is ignored by Git; Steamworks.NET is no longer installed via UPM.
 
-Simple usages guide: https://github.com/opstal-thomas/SteamCloudSaveManager/wiki
+Run the Steam client under the same OS user before connecting. The manager initializes Facepunch with the selected AppID and manually pumps callbacks on Unity's main thread. The actual native AppID is checked before enumerating or deleting files.
+
+Switching AppIDs without restarting is attempted using Facepunch's shutdown and initialization APIs, but is not guaranteed by Valve's native Steamworks SDK. If Steam reports the wrong AppID or initialization fails after switching, restart the manager (or Unity Editor). Test with disposable cloud saves.
+
+Simple usage guide: https://github.com/opstal-thomas/SteamCloudSaveManager/wiki
