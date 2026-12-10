@@ -14,16 +14,18 @@ namespace TMG {
 
         private SteamController steamController;
         private string fileName;
+        private uint appID;
 
         public void SetupEntry(string file, SteamController sController) {
             steamController = sController;
             fileName = file;
+            appID = steamController.ActiveAppID;
             fileNameDisplay.text = file;
             deleteButton.onClick.AddListener(RemoveFile);
         }
 
         private void RemoveFile() {
-            steamController.DeleteSaveFile(fileName);
+            steamController.DeleteSaveFile(fileName, appID);
         }
     }
 }

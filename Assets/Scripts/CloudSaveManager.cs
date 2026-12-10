@@ -47,11 +47,19 @@ namespace TMG {
 
         private void OnSteamUnhooked() {
             managementPanel.SetActive(false);
+            ClearSaveFiles();
+        }
+
+        private void ClearSaveFiles() {
+            for (int i = 0; i < contentPanel.childCount; i++) {
+                GameObject entry = contentPanel.GetChild(i).gameObject;
+                entry.SetActive(false);
+                Destroy(entry);
+            }
         }
 
         private void DrawSaveFiles() {
-            for (int i = 0; i < contentPanel.childCount; i++)
-                Destroy(contentPanel.GetChild(i).gameObject);
+            ClearSaveFiles();
 
             string[] saveFiles = steamController.GetCloudSaveFiles();
 

@@ -30,13 +30,13 @@ namespace TMG {
         }
         
         private void OnSteamUnhooked() {
+            warningText.text = string.Empty;
             initializePanel.SetActive(true);
         }
 
         private void OnSteamHooked(bool success, string error) {
-            if (!success)
-                warningText.text = "An error occured. " + error;
-            else
+            warningText.text = success ? string.Empty : "An error occurred. " + error;
+            if (success)
                 initializePanel.SetActive(false);
         }
 
