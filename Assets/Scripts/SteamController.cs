@@ -1,5 +1,6 @@
 ﻿using Steamworks;
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using UnityEngine;
@@ -13,6 +14,10 @@ namespace TMG {
     public class SteamController : MonoBehaviour {
 
         private bool initialized = false;
+        private bool shutdownRequested;
+        private Callback<SteamShutdown_t> steamShutdownCallback;
+
+        public uint ActiveAppID { get; private set; }
 
         public delegate void SteamHook(bool success, string error);
         public SteamHook onSteamHook;
@@ -27,7 +32,27 @@ namespace TMG {
             if (!initialized)
                 return;
 
-            SteamAPI.RunCallbacks();
+            try {
+                SteamAPI.RunCallbacks();
+            } catch (Exception error) {
+                Debug.LogException(error);
+                HandleSteamShutdown("The Steam connection was lost. " + error.Message);
+                return;
+            }
+
+            // Do not release the callback dispatcher while RunCallbacks is still executing.
+            if (shutdownRequested)
+                HandleSteamShutdown("Steam is shutting down. Start Steam and reconnect.");
+        }
+
+        private void OnSteamShutdown(SteamShutdown_t callback) {
+            shutdownRequested = true;
+        }
+
+        private void HandleSteamShutdown(string error) {
+            ShutdownSteam();
+            onSteamUnhooked?.Invoke();
+            onSteamHook?.Invoke(false, error);
         }
 
         private void OnDestroy() {
@@ -61,6 +86,8 @@ namespace TMG {
                         errorMessage = $"Steam initialized for AppID {actualAppID} instead of {appID}. Restart the manager (or Unity Editor) before trying again.";
                         ShutdownSteam();
                     } else {
+                        ActiveAppID = actualAppID;
+                        steamShutdownCallback = Callback<SteamShutdown_t>.Create(OnSteamShutdown);
                         errorMessage = string.Empty;
                     }
                 } else if (string.IsNullOrEmpty(errorMessage)) {
@@ -102,6 +129,12 @@ namespace TMG {
                 return;
 
             initialized = false;
+            ActiveAppID = 0;
+            shutdownRequested = false;
+
+            steamShutdownCallback?.Dispose();
+            steamShutdownCallback = null;
+
             try {
                 SteamAPI.Shutdown();
             } catch (Exception error) {
@@ -109,8 +142,22 @@ namespace TMG {
             }
         }
 
-        public void DeleteSaveFile(string fileName) {
-            bool success = initialized && !string.IsNullOrEmpty(fileName) && SteamRemoteStorage.FileDelete(fileName);
+        public void DeleteSaveFile(string fileName, uint appID) {
+            bool success = false;
+
+            if (initialized && appID == ActiveAppID && !string.IsNullOrEmpty(fileName)) {
+                try {
+                    // Verify the live context as well as the AppID captured by the file entry.
+                    if (SteamUtils.GetAppID().m_AppId == appID)
+                        success = SteamRemoteStorage.FileDelete(fileName);
+                } catch (Exception error) {
+                    Debug.LogException(error);
+                }
+            }
+
+            if (!success)
+                Debug.LogWarning($"[SteamController] Failed to delete '{fileName}' for AppID {appID}.");
+
             onSaveFileDeleted?.Invoke(success);
         }
 
@@ -119,11 +166,17 @@ namespace TMG {
                 return Array.Empty<string>();
 
             int fileCount = SteamRemoteStorage.GetFileCount();
-            string[] fileNames = new string[fileCount];
-            for (int i = 0; i < fileCount; i++)
-                fileNames[i] = SteamRemoteStorage.GetFileNameAndSize(i, out _);
+            if (fileCount <= 0)
+                return Array.Empty<string>();
 
-            return fileNames;
+            List<string> fileNames = new List<string>(fileCount);
+            for (int i = 0; i < fileCount; i++) {
+                string fileName = SteamRemoteStorage.GetFileNameAndSize(i, out int fileSize);
+                if (!string.IsNullOrEmpty(fileName) && fileSize >= 0)
+                    fileNames.Add(fileName);
+            }
+
+            return fileNames.ToArray();
         }
     }
 }
