@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>SteamCloudWorker</AssemblyName>
+    <RuntimeIdentifiers>win-x64;linux-x64</RuntimeIdentifiers>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <SteamworksSource>$(MSBuildProjectDirectory)/.steamworks</SteamworksSource>
+    <SteamworksCommit>ea51b029a5dbcb47a99d3c1fac930b811672ed32</SteamworksCommit>
+    <DefineConstants Condition="'$(RuntimeIdentifier)' == 'win-x64'">$(DefineConstants);STEAMWORKS_WIN;STEAMWORKS_X64</DefineConstants>
+    <DefineConstants Condition="'$(RuntimeIdentifier)' == 'linux-x64'">$(DefineConstants);STEAMWORKS_LIN_OSX;STEAMWORKS_X64</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs;SteamService.cs" />
+    <Compile Include="../Assets/Scripts/SteamWorkerRequest.cs;../Assets/Scripts/SteamWorkerResponse.cs" Link="Protocol/%(Filename)%(Extension)" />
+    <Compile Include="$(SteamworksSource)/com.rlabrecque.steamworks.net/Runtime/**/*.cs" />
+    <None Include="$(SteamworksSource)/LICENSE.txt" Link="Steamworks.NET-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Condition="'$(RuntimeIdentifier)' == 'win-x64'" Include="$(SteamworksSource)/com.rlabrecque.steamworks.net/Plugins/steam_api64.dll" Link="steam_api64.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Condition="'$(RuntimeIdentifier)' == 'linux-x64'" Include="$(SteamworksSource)/com.rlabrecque.steamworks.net/Plugins/libsteam_api.so" Link="libsteam_api.so" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="ValidateSteamworksSource" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(RuntimeIdentifier)' != 'win-x64' and '$(RuntimeIdentifier)' != 'linux-x64'" Text="Specify -r win-x64 or -r linux-x64 when building the worker." />
+    <Error Condition="!Exists('$(SteamworksSource)/com.rlabrecque.steamworks.net/Runtime/Steam.cs')" Text="Missing Steamworks.NET source. Follow the worker setup steps in README.md." />
+    <Exec Command="git -C &quot;$(SteamworksSource)&quot; rev-parse HEAD" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="ActualSteamworksCommit" />
+    </Exec>
+    <Error Condition="'$(ActualSteamworksCommit)' != '$(SteamworksCommit)'" Text="Steamworks.NET must be at the pinned 2025.165.0 commit ($(SteamworksCommit))." />
+  </Target>
+</Project>

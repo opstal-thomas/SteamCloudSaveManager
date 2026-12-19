@@ -1,8 +1,7 @@
-﻿using Steamworks;
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace TMG {
@@ -12,13 +11,16 @@ namespace TMG {
     /// Author: Thomas van Opstal for Total Mayhem Games
     /// </summary>
     public class SteamController : MonoBehaviour {
+        private const string STORED_APP_ID_KEY = "SteamCloudSaveManager.AppID";
+        private const int QUIT_TIMEOUT_MS = 6000;
 
-        private bool initialized;
-        private bool shutdownRequested;
-        private bool restartRequired;
-        private Callback<SteamShutdown_t> steamShutdownCallback;
+        private SteamWorkerClient worker;
+        private bool destroyed;
 
         public uint ActiveAppID { get; private set; }
+        public int SessionID { get; private set; }
+        public bool IsBusy { get; private set; }
+        public string LastDeleteError { get; private set; }
 
         public delegate void SteamHook(bool success, string error);
         public SteamHook onSteamHook;
@@ -29,39 +31,39 @@ namespace TMG {
         public delegate void SaveFileDeleted(bool success);
         public SaveFileDeleted onSaveFileDeleted;
 
+        public event Action<bool> onBusyChanged;
+
         private void Update() {
-            if (!initialized)
-                return;
+            if (!destroyed && !IsBusy && ActiveAppID != 0 && worker != null && worker.HasExited)
+                HandleWorkerExit();
+        }
 
+        private async void HandleWorkerExit() {
+            SetBusy(true);
             try {
-                SteamAPI.RunCallbacks();
-            } catch (Exception error) {
-                Debug.LogException(error);
-                HandleSteamShutdown("The Steam connection was lost. " + error.Message);
-                return;
+                await DisconnectAsync("The Steam worker exited. Reconnect to continue.");
+            } finally {
+                SetBusy(false);
             }
-
-            // Do not release the callback dispatcher while RunCallbacks is still executing.
-            if (shutdownRequested)
-                HandleSteamShutdown("Steam is shutting down. Start Steam and reconnect.");
-        }
-
-        private void OnSteamShutdown(SteamShutdown_t callback) {
-            shutdownRequested = true;
-        }
-
-        private void HandleSteamShutdown(string error) {
-            ShutdownSteam();
-            onSteamUnhooked?.Invoke();
-            onSteamHook?.Invoke(false, error);
         }
 
         private void OnDestroy() {
-            ShutdownSteam();
+            destroyed = true;
+            ActiveAppID = 0;
+            if (worker == null)
+                return;
+
+            try {
+                Task<bool> stopped = worker.StopAsync();
+                if (!stopped.Wait(QUIT_TIMEOUT_MS) || !stopped.Result)
+                    Debug.LogWarning("[SteamController] The Steam worker did not exit within the quit timeout.");
+            } catch (Exception error) {
+                Debug.LogException(error);
+            }
         }
 
-        public void HookToSteam(uint appID) {
-            if (initialized)
+        public async void HookToSteam(uint appID) {
+            if (destroyed || IsBusy || ActiveAppID != 0)
                 return;
 
             if (appID == 0) {
@@ -69,159 +71,173 @@ namespace TMG {
                 return;
             }
 
-            if (restartRequired || CallbackDispatcher.IsInitialized) {
-                onSteamHook?.Invoke(false, "Steam has an existing or incomplete connection. Restart the manager (or Unity Editor) before trying again.");
-                return;
-            }
-
+            SetBusy(true);
             string errorMessage = string.Empty;
-            bool initializing = false;
-
+            bool success = false;
             try {
-                string appId = appID.ToString(CultureInfo.InvariantCulture);
-                File.WriteAllText(GetSteamAppIdFilePath(), appId);
+                // Never start a second worker before the old process has exited.
+                if (worker != null && !await StopWorkerAsync())
+                    throw new InvalidOperationException("The previous Steam worker could not exit. Close it before reconnecting.");
+                if (destroyed)
+                    return;
 
-                // Supply the selected AppID before initializing the native API.
-                // Change only the manager's process environment.
-                Environment.SetEnvironmentVariable("SteamAppId", appId, EnvironmentVariableTarget.Process);
-                Environment.SetEnvironmentVariable("SteamGameId", appId, EnvironmentVariableTarget.Process);
+                worker = new SteamWorkerClient(appID);
+                await worker.StartAsync(GetWorkerPath());
+                if (destroyed)
+                    return;
 
-                // This is a standalone utility, not the Steam game being managed.
-                // RestartAppIfNecessary could launch the selected game instead.
-                initializing = true;
-                ESteamAPIInitResult result = SteamAPI.InitEx(out errorMessage);
-                initializing = false;
-                if (result == ESteamAPIInitResult.k_ESteamAPIInitResult_OK) {
-                    initialized = true;
-
-                    // Steam may retain a previous AppID in the current process.
-                    // Never allow save operations against an unexpected application.
-                    uint actualAppID = SteamUtils.GetAppID().m_AppId;
-                    if (actualAppID != appID) {
-                        errorMessage = $"Steam initialized for AppID {actualAppID} instead of {appID}. Restart the manager (or Unity Editor) before trying again.";
-                        ShutdownSteam();
-                    } else {
-                        ActiveAppID = actualAppID;
-                        steamShutdownCallback = Callback<SteamShutdown_t>.Create(OnSteamShutdown);
-                        errorMessage = string.Empty;
-                    }
-                } else {
-                    if (string.IsNullOrEmpty(errorMessage))
-                        errorMessage = $"Steam initialization failed ({result}).";
-
-                    // InitEx can fail after native initialization but before the managed
-                    // callback dispatcher is initialized. Do not unbalance its shutdown count.
-                    if (SteamAPI.GetHSteamPipe().m_HSteamPipe != 0)
-                        restartRequired = true;
-
-                    if (!restartRequired)
-                        errorMessage += " If switching AppIDs, restart the manager (or Unity Editor) and retry.";
+                ActiveAppID = appID;
+                SessionID++;
+                success = true;
+                try {
+                    PlayerPrefs.SetString(STORED_APP_ID_KEY, appID.ToString(CultureInfo.InvariantCulture));
+                    PlayerPrefs.Save();
+                } catch (Exception error) {
+                    Debug.LogException(error);
                 }
             } catch (Exception error) {
-                // An exception during initialization may leave the native context incomplete.
-                if (initializing)
-                    restartRequired = true;
-
-                ShutdownSteam();
-                errorMessage = error.Message;
+                if (!destroyed) {
+                    errorMessage = error.Message;
+                    if (!await StopWorkerAsync())
+                        errorMessage += " The worker could not exit. Close it before reconnecting.";
+                }
+            } finally {
+                SetBusy(false);
             }
 
-            if (restartRequired)
-                errorMessage += " Restart the manager (or Unity Editor) before trying again.";
-
-            onSteamHook?.Invoke(initialized, errorMessage);
-        }
-
-        private string GetSteamAppIdFilePath() {
-#if UNITY_EDITOR
-            return Path.Combine(Directory.GetCurrentDirectory(), "steam_appid.txt");
-#else
-            return Path.GetFullPath(Path.Combine(Application.dataPath, "..", "steam_appid.txt"));
-#endif
+            if (!destroyed)
+                onSteamHook?.Invoke(success, errorMessage);
         }
 
         public string GetStoredSteamAppID() {
+            if (PlayerPrefs.HasKey(STORED_APP_ID_KEY))
+                return PlayerPrefs.GetString(STORED_APP_ID_KEY);
+
+            // Migrate the previous manager preference without using it as a Steam context.
             try {
-                string appIdFilePath = GetSteamAppIdFilePath();
-                return File.Exists(appIdFilePath) ? File.ReadAllText(appIdFilePath).Trim() : string.Empty;
-            } catch (Exception ex) {
-                Debug.LogError($"[SteamAppIdUpdater] Failed to read steam_appid.txt: {ex}");
+                string legacyPath = Path.Combine(Application.dataPath, "..", "steam_appid.txt");
+                return File.Exists(legacyPath) ? File.ReadAllText(legacyPath).Trim() : string.Empty;
+            } catch (Exception error) {
+                Debug.LogException(error);
                 return string.Empty;
             }
         }
 
-        public void UnhookFromSteam() {
-            ShutdownSteam();
-            onSteamUnhooked?.Invoke();
-            if (restartRequired)
-                onSteamHook?.Invoke(false, "Steam could not shut down cleanly. Restart the manager (or Unity Editor).");
+        private static string GetWorkerPath() {
+            string rid;
+            string executable;
+            switch (Application.platform) {
+                case RuntimePlatform.WindowsEditor:
+                case RuntimePlatform.WindowsPlayer:
+                    rid = "win-x64";
+                    executable = "SteamCloudWorker.exe";
+                    break;
+                case RuntimePlatform.LinuxEditor:
+                case RuntimePlatform.LinuxPlayer:
+                    rid = "linux-x64";
+                    executable = "SteamCloudWorker";
+                    break;
+                default:
+                    throw new PlatformNotSupportedException("The Steam worker supports Windows and Linux x64.");
+            }
+
+            string root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+#if UNITY_EDITOR
+            return Path.Combine(root, "SteamCloudWorker", "publish", rid, executable);
+#else
+            return Path.Combine(root, "SteamCloudWorker", executable);
+#endif
         }
 
-        private void ShutdownSteam() {
-            if (!initialized)
+        public async void UnhookFromSteam() {
+            if (destroyed || IsBusy)
                 return;
 
-            initialized = false;
-            ActiveAppID = 0;
-            shutdownRequested = false;
-
+            SetBusy(true);
             try {
-                steamShutdownCallback?.Dispose();
-            } catch (Exception error) {
-                Debug.LogException(error);
+                await DisconnectAsync(null);
             } finally {
-                steamShutdownCallback = null;
-                try {
-                    SteamAPI.Shutdown();
-                } catch (Exception error) {
-                    // Do not attempt to open another app on an uncertain native context.
-                    restartRequired = true;
-                    Debug.LogException(error);
-                }
+                SetBusy(false);
             }
         }
 
-        private bool IsExpectedApp(uint appID) {
-            return initialized && !shutdownRequested && !restartRequired &&
-                   appID != 0 && appID == ActiveAppID && SteamUtils.GetAppID().m_AppId == appID;
+        private async Task<bool> StopWorkerAsync() {
+            ActiveAppID = 0;
+            SteamWorkerClient current = worker;
+            if (current == null)
+                return true;
+
+            try {
+                bool exited = await current.StopAsync();
+                if (exited && worker == current)
+                    worker = null;
+                return exited;
+            } catch (Exception error) {
+                Debug.LogException(error);
+                return false;
+            }
         }
 
-        public void DeleteSaveFile(string fileName, uint appID) {
+        private async Task DisconnectAsync(string error) {
+            if (!await StopWorkerAsync())
+                error = (string.IsNullOrEmpty(error) ? string.Empty : error + " ") + "The Steam worker could not exit. Close it before reconnecting.";
+
+            if (destroyed)
+                return;
+
+            onSteamUnhooked?.Invoke();
+            if (!string.IsNullOrEmpty(error))
+                onSteamHook?.Invoke(false, error);
+        }
+
+        private void SetBusy(bool busy) {
+            if (destroyed)
+                return;
+            IsBusy = busy;
+            onBusyChanged?.Invoke(busy);
+        }
+
+        public async void DeleteSaveFile(string fileName, uint appID, int sessionID) {
+            if (destroyed || IsBusy || worker == null || appID == 0 || appID != ActiveAppID || sessionID != SessionID || string.IsNullOrEmpty(fileName))
+                return;
+
             bool success = false;
-
+            LastDeleteError = string.Empty;
+            SetBusy(true);
             try {
-                if (!string.IsNullOrEmpty(fileName) && IsExpectedApp(appID))
-                    success = SteamRemoteStorage.FileDelete(fileName);
+                SteamWorkerResponse response = await worker.RequestAsync("DeleteFile", fileName);
+                success = response.success;
+                if (!success && !destroyed) {
+                    LastDeleteError = string.IsNullOrEmpty(response.error) ? "Steam could not delete the save file." : response.error;
+                    Debug.LogWarning("[SteamController] " + LastDeleteError);
+                }
             } catch (Exception error) {
-                Debug.LogException(error);
+                if (!destroyed)
+                    await DisconnectAsync("The delete result could not be confirmed. Reconnect and refresh the file list before retrying. " + error.Message);
+            } finally {
+                SetBusy(false);
             }
 
-            if (!success)
-                Debug.LogWarning($"[SteamController] Failed to delete '{fileName}' for AppID {appID}.");
-
-            onSaveFileDeleted?.Invoke(success);
+            if (!destroyed)
+                onSaveFileDeleted?.Invoke(success);
         }
 
-        public string[] GetCloudSaveFiles() {
+        public async Task<string[]> GetCloudSaveFilesAsync() {
+            if (destroyed || IsBusy || ActiveAppID == 0 || worker == null)
+                return null;
+
+            SetBusy(true);
             try {
-                if (!IsExpectedApp(ActiveAppID))
-                    return Array.Empty<string>();
-
-                int fileCount = SteamRemoteStorage.GetFileCount();
-                if (fileCount <= 0)
-                    return Array.Empty<string>();
-
-                List<string> fileNames = new List<string>(fileCount);
-                for (int i = 0; i < fileCount; i++) {
-                    string fileName = SteamRemoteStorage.GetFileNameAndSize(i, out int fileSize);
-                    if (!string.IsNullOrEmpty(fileName) && fileSize >= 0)
-                        fileNames.Add(fileName);
-                }
-
-                return fileNames.ToArray();
+                SteamWorkerResponse response = await worker.RequestAsync("ListFiles");
+                if (!response.success || response.files == null)
+                    throw new InvalidOperationException(response.error ?? "Steam could not list the saves.");
+                return destroyed ? null : response.files;
             } catch (Exception error) {
-                Debug.LogException(error);
-                return Array.Empty<string>();
+                if (!destroyed)
+                    await DisconnectAsync("Could not retrieve cloud saves. " + error.Message);
+                return null;
+            } finally {
+                SetBusy(false);
             }
         }
     }

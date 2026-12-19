@@ -60,3 +60,12 @@ sysinfo.txt
 # Crashlytics generated file
 crashlytics-build.properties
 
+# Standalone Steam worker source and generated outputs
+!/SteamCloudWorker/SteamCloudWorker.csproj
+!/SteamCloudWorker.Tests/*.csproj
+/SteamCloudWorker/.steamworks/
+/SteamCloudWorker/bin/
+/SteamCloudWorker/obj/
+/SteamCloudWorker/publish/
+/SteamCloudWorker.Tests/bin/
+/SteamCloudWorker.Tests/obj/

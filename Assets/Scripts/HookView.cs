@@ -20,15 +20,22 @@ namespace TMG {
             appIdInputfield.text = steamController.GetStoredSteamAppID();
             steamController.onSteamHook += OnSteamHooked;
             steamController.onSteamUnhooked += OnSteamUnhooked;
+            steamController.onBusyChanged += OnBusyChanged;
             initializeButton.onClick.AddListener(HookToSteam);
         }
 
         private void OnDestroy() {
             steamController.onSteamHook -= OnSteamHooked;
             steamController.onSteamUnhooked -= OnSteamUnhooked;
+            steamController.onBusyChanged -= OnBusyChanged;
             initializeButton.onClick.RemoveAllListeners();
         }
         
+        private void OnBusyChanged(bool busy) {
+            initializeButton.interactable = !busy;
+            appIdInputfield.interactable = !busy;
+        }
+
         private void OnSteamUnhooked() {
             warningText.text = string.Empty;
             initializePanel.SetActive(true);

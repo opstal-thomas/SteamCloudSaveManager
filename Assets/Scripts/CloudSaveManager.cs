@@ -1,3 +1,4 @@
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -17,10 +18,13 @@ namespace TMG {
         [SerializeField] private Button unhookFromSteamButton;
         [SerializeField] private Button refreshButton;
 
+        private GameObject errorEntry;
+
         private void Start() {
             steamController.onSteamHook += OnSteamHooked;
             steamController.onSteamUnhooked += OnSteamUnhooked;
             steamController.onSaveFileDeleted += OnSaveFileDeleted;
+            steamController.onBusyChanged += OnBusyChanged;
             unhookFromSteamButton.onClick.AddListener(steamController.UnhookFromSteam);
             refreshButton.onClick.AddListener(DrawSaveFiles);
         }
@@ -29,13 +33,36 @@ namespace TMG {
             steamController.onSteamHook -= OnSteamHooked;
             steamController.onSteamUnhooked -= OnSteamUnhooked;
             steamController.onSaveFileDeleted -= OnSaveFileDeleted;
+            steamController.onBusyChanged -= OnBusyChanged;
             unhookFromSteamButton.onClick.RemoveAllListeners();
             refreshButton.onClick.RemoveAllListeners();
         }
 
+        private void OnBusyChanged(bool busy) {
+            refreshButton.interactable = !busy;
+            unhookFromSteamButton.interactable = !busy;
+        }
+
         private void OnSaveFileDeleted(bool success) {
-            if (success)
+            if (success) {
                 DrawSaveFiles();
+            } else if (steamController.ActiveAppID != 0 && !string.IsNullOrEmpty(steamController.LastDeleteError)) {
+                if (errorEntry != null) {
+                    errorEntry.SetActive(false);
+                    Destroy(errorEntry);
+                }
+                errorEntry = Instantiate(noSaveFilesEntry, contentPanel);
+                errorEntry.transform.SetAsFirstSibling();
+                TMP_Text message = errorEntry.GetComponentInChildren<TMP_Text>();
+                if (message != null) {
+                    message.richText = false;
+                    message.text = steamController.LastDeleteError;
+                } else {
+                    errorEntry.SetActive(false);
+                    Destroy(errorEntry);
+                    errorEntry = null;
+                }
+            }
         }
 
         private void OnSteamHooked(bool success, string error) {
@@ -51,6 +78,7 @@ namespace TMG {
         }
 
         private void ClearSaveFiles() {
+            errorEntry = null;
             for (int i = 0; i < contentPanel.childCount; i++) {
                 GameObject entry = contentPanel.GetChild(i).gameObject;
                 entry.SetActive(false);
@@ -58,10 +86,16 @@ namespace TMG {
             }
         }
 
-        private void DrawSaveFiles() {
+        private async void DrawSaveFiles() {
+            if (steamController.IsBusy || steamController.ActiveAppID == 0)
+                return;
+
+            int sessionID = steamController.SessionID;
             ClearSaveFiles();
 
-            string[] saveFiles = steamController.GetCloudSaveFiles();
+            string[] saveFiles = await steamController.GetCloudSaveFilesAsync();
+            if (this == null || saveFiles == null || steamController.ActiveAppID == 0 || sessionID != steamController.SessionID)
+                return;
 
             foreach (string file in saveFiles) {
                 GameObject entry = Instantiate(saveGameEntry, contentPanel);
