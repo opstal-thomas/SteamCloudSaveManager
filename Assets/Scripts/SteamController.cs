@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace TMG {
@@ -16,6 +15,8 @@ namespace TMG {
 
         private bool initialized;
         private bool shutdownRequested;
+        private bool restartRequired;
+        private Callback<SteamShutdown_t> steamShutdownCallback;
 
         public uint ActiveAppID { get; private set; }
 
@@ -33,20 +34,19 @@ namespace TMG {
                 return;
 
             try {
-                SteamClient.RunCallbacks();
+                SteamAPI.RunCallbacks();
             } catch (Exception error) {
                 Debug.LogException(error);
                 HandleSteamShutdown("The Steam connection was lost. " + error.Message);
                 return;
             }
 
-            // Facepunch cleans up its own interfaces on Steam shutdown.
-            // Update the UI only after the callback pump has returned.
-            if (shutdownRequested || !SteamClient.IsValid)
+            // Do not release the callback dispatcher while RunCallbacks is still executing.
+            if (shutdownRequested)
                 HandleSteamShutdown("Steam is shutting down. Start Steam and reconnect.");
         }
 
-        private void OnSteamShutdown() {
+        private void OnSteamShutdown(SteamShutdown_t callback) {
             shutdownRequested = true;
         }
 
@@ -69,37 +69,65 @@ namespace TMG {
                 return;
             }
 
+            if (restartRequired || CallbackDispatcher.IsInitialized) {
+                onSteamHook?.Invoke(false, "Steam has an existing or incomplete connection. Restart the manager (or Unity Editor) before trying again.");
+                return;
+            }
+
             string errorMessage = string.Empty;
+            bool initializing = false;
 
             try {
-                if (SteamClient.IsValid) {
-                    onSteamHook?.Invoke(false, "Steam is already initialized. Restart the manager (or Unity Editor).");
-                    return;
+                string appId = appID.ToString(CultureInfo.InvariantCulture);
+                File.WriteAllText(GetSteamAppIdFilePath(), appId);
+
+                // Supply the selected AppID before initializing the native API.
+                // Change only the manager's process environment.
+                Environment.SetEnvironmentVariable("SteamAppId", appId, EnvironmentVariableTarget.Process);
+                Environment.SetEnvironmentVariable("SteamGameId", appId, EnvironmentVariableTarget.Process);
+
+                // This is a standalone utility, not the Steam game being managed.
+                // RestartAppIfNecessary could launch the selected game instead.
+                initializing = true;
+                ESteamAPIInitResult result = SteamAPI.InitEx(out errorMessage);
+                initializing = false;
+                if (result == ESteamAPIInitResult.k_ESteamAPIInitResult_OK) {
+                    initialized = true;
+
+                    // Steam may retain a previous AppID in the current process.
+                    // Never allow save operations against an unexpected application.
+                    uint actualAppID = SteamUtils.GetAppID().m_AppId;
+                    if (actualAppID != appID) {
+                        errorMessage = $"Steam initialized for AppID {actualAppID} instead of {appID}. Restart the manager (or Unity Editor) before trying again.";
+                        ShutdownSteam();
+                    } else {
+                        ActiveAppID = actualAppID;
+                        steamShutdownCallback = Callback<SteamShutdown_t>.Create(OnSteamShutdown);
+                        errorMessage = string.Empty;
+                    }
+                } else {
+                    if (string.IsNullOrEmpty(errorMessage))
+                        errorMessage = $"Steam initialization failed ({result}).";
+
+                    // InitEx can fail after native initialization but before the managed
+                    // callback dispatcher is initialized. Do not unbalance its shutdown count.
+                    if (SteamAPI.GetHSteamPipe().m_HSteamPipe != 0)
+                        restartRequired = true;
+
+                    if (!restartRequired)
+                        errorMessage += " If switching AppIDs, restart the manager (or Unity Editor) and retry.";
                 }
-
-                // Keep the selected AppID on disk for the next launch.
-                File.WriteAllText(GetSteamAppIdFilePath(), appID.ToString(CultureInfo.InvariantCulture));
-
-                // Facepunch sets SteamAppId and SteamGameId itself.
-                // Pump callbacks on Unity's main thread.
-                SteamClient.Init(appID, asyncCallbacks: false);
-
-                if (!SteamClient.IsValid)
-                    throw new InvalidOperationException("Steam initialization failed.");
-
-                // SteamClient.AppId is assigned from the Init argument.
-                // Query the actual native context before exposing destructive operations.
-                uint actualAppID = GetNativeAppID();
-                if (actualAppID != appID)
-                    throw new InvalidOperationException($"Steam initialized for AppID {actualAppID} instead of {appID}. Restart the manager (or Unity Editor) before trying again.");
-
-                ActiveAppID = actualAppID;
-                SteamUtils.OnSteamShutdown += OnSteamShutdown;
-                initialized = true;
             } catch (Exception error) {
+                // An exception during initialization may leave the native context incomplete.
+                if (initializing)
+                    restartRequired = true;
+
                 ShutdownSteam();
                 errorMessage = error.Message;
             }
+
+            if (restartRequired)
+                errorMessage += " Restart the manager (or Unity Editor) before trying again.";
 
             onSteamHook?.Invoke(initialized, errorMessage);
         }
@@ -125,26 +153,37 @@ namespace TMG {
         public void UnhookFromSteam() {
             ShutdownSteam();
             onSteamUnhooked?.Invoke();
+            if (restartRequired)
+                onSteamHook?.Invoke(false, "Steam could not shut down cleanly. Restart the manager (or Unity Editor).");
         }
 
         private void ShutdownSteam() {
+            if (!initialized)
+                return;
+
             initialized = false;
             ActiveAppID = 0;
             shutdownRequested = false;
 
-            SteamUtils.OnSteamShutdown -= OnSteamShutdown;
-
             try {
-                if (SteamClient.IsValid)
-                    SteamClient.Shutdown();
+                steamShutdownCallback?.Dispose();
             } catch (Exception error) {
                 Debug.LogException(error);
+            } finally {
+                steamShutdownCallback = null;
+                try {
+                    SteamAPI.Shutdown();
+                } catch (Exception error) {
+                    // Do not attempt to open another app on an uncertain native context.
+                    restartRequired = true;
+                    Debug.LogException(error);
+                }
             }
         }
 
         private bool IsExpectedApp(uint appID) {
-            return initialized && !shutdownRequested && SteamClient.IsValid &&
-                   appID != 0 && appID == ActiveAppID && GetNativeAppID() == appID;
+            return initialized && !shutdownRequested && !restartRequired &&
+                   appID != 0 && appID == ActiveAppID && SteamUtils.GetAppID().m_AppId == appID;
         }
 
         public void DeleteSaveFile(string fileName, uint appID) {
@@ -168,9 +207,14 @@ namespace TMG {
                 if (!IsExpectedApp(ActiveAppID))
                     return Array.Empty<string>();
 
-                List<string> fileNames = new List<string>();
-                foreach (string fileName in SteamRemoteStorage.Files) {
-                    if (!string.IsNullOrEmpty(fileName))
+                int fileCount = SteamRemoteStorage.GetFileCount();
+                if (fileCount <= 0)
+                    return Array.Empty<string>();
+
+                List<string> fileNames = new List<string>(fileCount);
+                for (int i = 0; i < fileCount; i++) {
+                    string fileName = SteamRemoteStorage.GetFileNameAndSize(i, out int fileSize);
+                    if (!string.IsNullOrEmpty(fileName) && fileSize >= 0)
                         fileNames.Add(fileName);
                 }
 
@@ -180,41 +224,5 @@ namespace TMG {
                 return Array.Empty<string>();
             }
         }
-
-        // Facepunch 2.5.2 exposes ISteamUtils.GetAppID internally only.
-        // Match the native flat API and library names used by the pinned release.
-#if UNITY_EDITOR_WIN || (!UNITY_EDITOR && UNITY_STANDALONE_WIN)
-        [DllImport("steam_api64", EntryPoint = "SteamAPI_SteamUtils_v010", CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr GetSteamUtils64();
-
-        [DllImport("steam_api64", EntryPoint = "SteamAPI_ISteamUtils_GetAppID", CallingConvention = CallingConvention.Cdecl)]
-        private static extern uint GetAppID64(IntPtr self);
-
-        [DllImport("steam_api", EntryPoint = "SteamAPI_SteamUtils_v010", CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr GetSteamUtils32();
-
-        [DllImport("steam_api", EntryPoint = "SteamAPI_ISteamUtils_GetAppID", CallingConvention = CallingConvention.Cdecl)]
-        private static extern uint GetAppID32(IntPtr self);
-
-        private static uint GetNativeAppID() {
-            bool is64Bit = IntPtr.Size == 8;
-            IntPtr steamUtils = is64Bit ? GetSteamUtils64() : GetSteamUtils32();
-            if (steamUtils == IntPtr.Zero)
-                return 0;
-
-            return is64Bit ? GetAppID64(steamUtils) : GetAppID32(steamUtils);
-        }
-#else
-        [DllImport("libsteam_api", EntryPoint = "SteamAPI_SteamUtils_v010", CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr GetSteamUtils();
-
-        [DllImport("libsteam_api", EntryPoint = "SteamAPI_ISteamUtils_GetAppID", CallingConvention = CallingConvention.Cdecl)]
-        private static extern uint GetAppID(IntPtr self);
-
-        private static uint GetNativeAppID() {
-            IntPtr steamUtils = GetSteamUtils();
-            return steamUtils == IntPtr.Zero ? 0 : GetAppID(steamUtils);
-        }
-#endif
     }
 }
